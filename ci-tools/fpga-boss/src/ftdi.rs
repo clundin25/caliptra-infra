@@ -2,14 +2,35 @@
 
 use std::ffi::{c_int, CStr};
 
+use anyhow::Context;
 use libftdi1_sys::{ftdi_bits_type, ftdi_parity_type, ftdi_stopbits_type};
 use rusb::{Device, GlobalContext};
 
 use crate::UsbPortPath;
 
+pub(crate) fn validate_ftdi_vid_pid(
+    port_path: &UsbPortPath,
+    vendor_id: u16,
+    product_id: u16,
+) -> anyhow::Result<()> {
+    match (vendor_id, product_id) {
+        (0x0403, _) | (0x04e8, 0x6001) => Ok(()),
+        (0x0424, _) => anyhow::bail!(
+            "Refusing to open non-FTDI USB device at {port_path} (VID:PID {vendor_id:04x}:{product_id:04x}); {vendor_id:04x}:{product_id:04x} is a Microchip USB hub/media-reader (SDWire) and sending FTDI vendor commands to it can force it into DFU mode; expected FTDI (0403:*) or SDWire FTDI (04e8:6001)"
+        ),
+        _ => anyhow::bail!(
+            "Refusing to open non-FTDI USB device at {port_path} (VID:PID {vendor_id:04x}:{product_id:04x}); expected FTDI (0403:*) or SDWire FTDI (04e8:6001)"
+        ),
+    }
+}
+
 fn device_from_path(port_path: &UsbPortPath) -> anyhow::Result<Device<GlobalContext>> {
     for dev in rusb::devices()?.iter() {
         if dev.bus_number() == port_path.bus && dev.port_numbers()? == port_path.ports {
+            let desc = dev
+                .device_descriptor()
+                .with_context(|| format!("Failed to read USB device descriptor for {port_path}"))?;
+            validate_ftdi_vid_pid(port_path, desc.vendor_id(), desc.product_id())?;
             return Ok(dev);
         }
     }
@@ -179,5 +200,47 @@ impl Drop for FtdiCtx {
     fn drop(&mut self) {
         unsafe { libftdi1_sys::ftdi_usb_close(self.ctx) };
         unsafe { libftdi1_sys::ftdi_free(self.ctx) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn test_validate_ftdi_vid_pid_allows_ftdi_and_sdwire() {
+        let port = UsbPortPath::from_str("1-1.1.3").unwrap();
+        // ZCU104 & VCK190 FT4232H
+        validate_ftdi_vid_pid(&port, 0x0403, 0x6011).unwrap();
+        // C232HM-DDHSL (--boss_ftdi)
+        validate_ftdi_vid_pid(&port, 0x0403, 0x6014).unwrap();
+        // SDWire/SDWireC FT245R mux
+        validate_ftdi_vid_pid(&port, 0x04e8, 0x6001).unwrap();
+    }
+
+    #[test]
+    fn test_validate_ftdi_vid_pid_rejects_microchip_and_other_devices() {
+        let port = UsbPortPath::from_str("1-1.2.1").unwrap();
+
+        for (pid, expected_vid_pid) in [
+            (0x4050, "0424:4050"),
+            (0x2640, "0424:2640"),
+            (0x2df0, "0424:2df0"),
+        ] {
+            let err = validate_ftdi_vid_pid(&port, 0x0424, pid).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected_vid_pid), "msg={msg}");
+            assert!(msg.contains("Microchip"), "msg={msg}");
+            assert!(msg.contains("DFU"), "msg={msg}");
+            assert!(msg.contains("1-1.2.1"), "msg={msg}");
+        }
+
+        let err = validate_ftdi_vid_pid(&port, 0x05e3, 0x0610).unwrap_err();
+        let msg = format!("{err:#}");
+        assert_eq!(
+            msg,
+            "Refusing to open non-FTDI USB device at 1-1.2.1 (VID:PID 05e3:0610); expected FTDI (0403:*) or SDWire FTDI (04e8:6001)"
+        );
     }
 }
