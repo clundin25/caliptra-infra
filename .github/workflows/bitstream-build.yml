@@ -7,9 +7,7 @@ on:
     branches:
       - main
     paths:
-      - ".github/workflows/bitstream-build.yml"
       - ".gitmodules"
-      - "ci-tools/bitstream-downloader/**"
       - "hw/1.x/**"
       - "hw/2.0/**"
       - "hw/2.1/**"
@@ -53,8 +51,19 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-          submodules: false
+          fetch-depth: 1
+          submodules: ${{ github.event_name == 'push' && 'recursive' || 'false' }}
+
+      - name: Checkout previous revision
+        id: checkout-before
+        if: github.event_name == 'push' && github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.before }}
+          path: .ci-before
+          fetch-depth: 1
+          submodules: recursive
 
       - name: Define build matrix
         id: set-matrix
@@ -63,8 +72,7 @@ jobs:
           INPUT_TARGET: ${{ inputs.target }}
           INPUT_VARIANT: ${{ inputs.variant }}
           INPUT_INCLUDE_STANDARD: ${{ inputs.include_standard }}
-          BEFORE_SHA: ${{ github.event.before }}
-          AFTER_SHA: ${{ github.sha }}
+          BEFORE_ROOT: ${{ steps.checkout-before.outcome == 'success' && '.ci-before' || '' }}
         run: cargo run --manifest-path ci-tools/Cargo.toml -p caliptra-bitstream-downloader -- ci-matrix
 
   build-bitstream:
@@ -79,6 +87,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
+          fetch-depth: 1
           submodules: false
 
       - name: Install Rust toolchain

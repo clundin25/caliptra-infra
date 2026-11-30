@@ -1,6 +1,5 @@
 // Licensed under the Apache-2.0 license
 
-use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -15,6 +14,10 @@ use chrono::Utc;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::inputs::{
+    DEFAULT_GCS_BASE_URL, DEFAULT_GCS_BUCKET, DEFAULT_GITHUB_REPOSITORY, ExistingConfig,
+    compute_push_matrix, compute_variant_input_hash,
+};
 use crate::{MANIFEST_SCHEMA_VERSION, Manifest};
 
 pub const DEFAULT_VIVADO_SETTINGS: &str = "/vck190-tools/Vivado/2024.2/settings64.sh";
@@ -675,12 +678,6 @@ pub struct MatrixOutput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PushSelection {
-    All,
-    Subtargets(BTreeSet<Subtarget>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BundleArtifacts {
     Zcu104 {
         bin_file: PathBuf,
@@ -826,108 +823,42 @@ pub fn filter_dispatch_matrix(
     Ok(entries)
 }
 
-fn insert_matching_subtargets(path: &str, selected: &mut BTreeSet<Subtarget>) {
-    // Prefer granular per-subtarget prefixes (`hw/2.x/core/...`, `hw/2.x/subsystem/...`)
-    // before falling back to shared release directories (`hw/2.x/caliptra-ss`).
-    if let Some(st) = Subtarget::ALL
-        .iter()
-        .copied()
-        .find(|st| path.starts_with(st.hw_prefix()))
-    {
-        selected.insert(st);
-        return;
+fn existing_config_from_env() -> Option<ExistingConfig> {
+    if env::var_os("CALIPTRA_SKIP_EXISTING_CHECK").is_some() {
+        return None;
     }
-
-    for &release in Release::ALL {
-        let is_shared_ss = release.ss_submodule_path().is_some_and(|p| path == p);
-        if is_shared_ss || path.starts_with(release.hw_prefix()) {
-            selected.extend(
-                Subtarget::ALL
-                    .iter()
-                    .copied()
-                    .filter(|st| st.release() == release),
-            );
-            return;
-        }
-    }
+    Some(ExistingConfig {
+        bucket: env::var("CALIPTRA_BITSTREAM_GCS_BUCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_GCS_BUCKET.to_string()),
+        api_base_url: env::var("CALIPTRA_BITSTREAM_GCS_API_BASE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_GCS_BASE_URL.to_string()),
+        download_base_url: env::var("CALIPTRA_BITSTREAM_GCS_DOWNLOAD_BASE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_GCS_BASE_URL.to_string()),
+        repository: env::var("GITHUB_REPOSITORY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_REPOSITORY.to_string()),
+    })
 }
 
-pub fn classify_push_paths<'a>(
-    changed_paths: impl IntoIterator<Item = &'a str>,
-    hw_diff_paths: impl IntoIterator<Item = &'a str>,
-) -> PushSelection {
-    let mut gitmodules_changed = false;
-    let mut selected = BTreeSet::new();
-
-    for path in changed_paths {
-        if path.is_empty() {
-            continue;
-        }
-        if path == ".github/workflows/bitstream-build.yml"
-            || path == "ci-tools/bitstream-downloader"
-            || path.starts_with("ci-tools/bitstream-downloader/")
-        {
-            return PushSelection::All;
-        }
-        if path == ".gitmodules" {
-            gitmodules_changed = true;
-        }
-        insert_matching_subtargets(path, &mut selected);
-    }
-
-    if gitmodules_changed {
-        for path in hw_diff_paths {
-            if path.is_empty() {
-                continue;
-            }
-            insert_matching_subtargets(path, &mut selected);
-        }
-        if selected.is_empty() {
-            return PushSelection::All;
-        }
-    }
-
-    PushSelection::Subtargets(selected)
+fn resolve_before_root(repo_root: &Path, val: Option<&str>) -> Option<PathBuf> {
+    let raw = val.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = PathBuf::from(raw);
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        repo_root.join(path)
+    };
+    abs.join("hw").is_dir().then_some(abs)
 }
 
-fn git_commit_exists(repo_root: &Path, rev: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["cat-file", "-e", &format!("{rev}^{{commit}}")])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-fn git_diff_names(
-    repo_root: &Path,
-    before: &str,
-    after: &str,
-    pathspec: Option<&str>,
-) -> Result<Vec<String>> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo_root)
-        .args(["diff", "--name-only", before, after]);
-    if let Some(p) = pathspec {
-        cmd.arg("--").arg(p);
-    }
-    let out = cmd.output().context("failed to execute git diff")?;
-    if !out.status.success() {
-        bail!(
-            "git diff --name-only {before} {after} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect())
-}
-
-pub fn compute_ci_matrix(repo_root: &Path) -> Result<MatrixOutput> {
+pub async fn compute_ci_matrix(repo_root: &Path) -> Result<MatrixOutput> {
     let event_name = env::var("EVENT_NAME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -950,52 +881,17 @@ pub fn compute_ci_matrix(repo_root: &Path) -> Result<MatrixOutput> {
         return Ok(MatrixOutput { include });
     }
 
-    let before_sha = env::var("BEFORE_SHA").unwrap_or_default();
-    let after_sha = env::var("AFTER_SHA")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("GITHUB_SHA").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "HEAD".to_string());
+    let before_root_env = env::var("BEFORE_ROOT").ok();
+    let before_root = resolve_before_root(repo_root, before_root_env.as_deref());
 
-    let selection =
-        if before_sha.is_empty() || before_sha == "0000000000000000000000000000000000000000" {
-            PushSelection::All
-        } else {
-            if !git_commit_exists(repo_root, &before_sha) {
-                let _ = Command::new("git")
-                    .arg("-C")
-                    .arg(repo_root)
-                    .args(["fetch", "--no-tags", "--depth=1", "origin", &before_sha])
-                    .output();
-            }
-            if !git_commit_exists(repo_root, &before_sha) {
-                PushSelection::All
-            } else {
-                let changed = git_diff_names(repo_root, &before_sha, &after_sha, None)?;
-                let hw_diff = if changed.iter().any(|p| p == ".gitmodules") {
-                    git_diff_names(repo_root, &before_sha, &after_sha, Some("hw/"))?
-                } else {
-                    Vec::new()
-                };
-                classify_push_paths(
-                    changed.iter().map(String::as_str),
-                    hw_diff.iter().map(String::as_str),
-                )
-            }
-        };
-
-    let include = match selection {
-        PushSelection::All => all_specs().map(VariantSpec::to_matrix_entry).collect(),
-        PushSelection::Subtargets(subtargets) => all_specs()
-            .filter(|v| subtargets.contains(&v.subtarget))
-            .map(VariantSpec::to_matrix_entry)
-            .collect(),
-    };
+    let existing_config = existing_config_from_env();
+    let include =
+        compute_push_matrix(repo_root, before_root.as_deref(), existing_config.as_ref()).await?;
     Ok(MatrixOutput { include })
 }
 
-pub fn run_ci_matrix(repo_root: &Path) -> Result<()> {
-    let output = compute_ci_matrix(repo_root)?;
+pub async fn run_ci_matrix(repo_root: &Path) -> Result<()> {
+    let output = compute_ci_matrix(repo_root).await?;
     let matrix_json = serde_json::to_string(&output)?;
     let has_targets = !output.include.is_empty();
     let formatted = format!("matrix={matrix_json}\nhas_targets={has_targets}\n");
@@ -1318,6 +1214,7 @@ pub fn build_bundle_manifest(
     spec: &VariantSpec,
     opts: &BundleOptions,
     ss_commit: Option<String>,
+    input_hash: Option<String>,
 ) -> Manifest {
     Manifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
@@ -1328,6 +1225,7 @@ pub fn build_bundle_manifest(
         date: Utc::now().to_rfc3339(),
         commit_hash: opts.commit_hash.clone(),
         caliptra_ss_commit: ss_commit,
+        input_hash,
         job_id: opts.job_id.clone(),
         segmented: spec.segmented,
         github_pr: None,
@@ -1354,6 +1252,7 @@ pub async fn run_bundle(repo_root: &Path, opts: &BundleOptions) -> Result<()> {
     } else {
         None
     };
+    let input_hash = compute_variant_input_hash(repo_root, spec)?;
     let artifacts = collect_bundle_artifacts(spec.board, spec.segmented, &opts.staging_dir)?;
 
     fs::create_dir_all(&opts.output_dir).with_context(|| {
@@ -1367,7 +1266,7 @@ pub async fn run_bundle(repo_root: &Path, opts: &BundleOptions) -> Result<()> {
         BundleArtifacts::Zcu104 { bin_file } => (None, None, Some(bin_file)),
         BundleArtifacts::Vck190 { xsa_file, pdi_file } => (Some(xsa_file), pdi_file, None),
     };
-    let manifest = build_bundle_manifest(spec, opts, ss_commit);
+    let manifest = build_bundle_manifest(spec, opts, ss_commit, input_hash);
 
     crate::create_manifest_bundle(
         manifest,
@@ -1400,7 +1299,7 @@ pub async fn run_bundle(repo_root: &Path, opts: &BundleOptions) -> Result<()> {
 mod tests {
     use super::*;
     use flate2::read::GzDecoder;
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
     use tar::Archive as TarArchive;
     use tempfile::TempDir;
 
@@ -1496,66 +1395,6 @@ mod tests {
         assert!(filter_dispatch_matrix(Some("unknown"), None, true).is_err());
         assert!(filter_dispatch_matrix(Some("core-2.0-segmented"), None, true).is_err());
         assert!(filter_dispatch_matrix(None, Some("unknown"), true).is_err());
-    }
-
-    #[test]
-    fn push_path_classification() {
-        assert_eq!(
-            classify_push_paths(["hw/2.2/subsystem/fpga/fpga_configuration.tcl"], []),
-            PushSelection::Subtargets(BTreeSet::from([Subtarget::V2_2Subsystem]))
-        );
-        assert_eq!(
-            classify_push_paths(["hw/2.2/core/fpga/src/caliptra_wrapper_top.sv"], []),
-            PushSelection::Subtargets(BTreeSet::from([Subtarget::V2_2Core]))
-        );
-        assert_eq!(
-            classify_push_paths(["hw/2.0/caliptra-ss"], []),
-            PushSelection::Subtargets(BTreeSet::from([
-                Subtarget::V2_0Core,
-                Subtarget::V2_0Subsystem
-            ]))
-        );
-        assert_eq!(
-            classify_push_paths(["hw/2.1/caliptra-ss"], []),
-            PushSelection::Subtargets(BTreeSet::from([
-                Subtarget::V2_1Core,
-                Subtarget::V2_1Subsystem
-            ]))
-        );
-        assert_eq!(
-            classify_push_paths(["hw/2.2/caliptra-ss"], []),
-            PushSelection::Subtargets(BTreeSet::from([
-                Subtarget::V2_2Core,
-                Subtarget::V2_2Subsystem
-            ]))
-        );
-        assert_eq!(
-            classify_push_paths(["hw/1.x/fpga/src/caliptra_wrapper_top.sv"], []),
-            PushSelection::Subtargets(BTreeSet::from([Subtarget::V1x]))
-        );
-        assert_eq!(
-            classify_push_paths(["hw/fpga/create_boot_bin.sh", "hw/README.md"], []),
-            PushSelection::Subtargets(BTreeSet::new())
-        );
-        assert_eq!(
-            classify_push_paths(["ci-tools/bitstream-downloader/src/builder.rs"], []),
-            PushSelection::All
-        );
-        assert_eq!(
-            classify_push_paths([".github/workflows/bitstream-build.yml"], []),
-            PushSelection::All
-        );
-        assert_eq!(
-            classify_push_paths(
-                [".gitmodules", "hw/2.1/caliptra-ss"],
-                ["hw/2.1/caliptra-ss"]
-            ),
-            PushSelection::Subtargets(BTreeSet::from([
-                Subtarget::V2_1Core,
-                Subtarget::V2_1Subsystem
-            ]))
-        );
-        assert_eq!(classify_push_paths([".gitmodules"], []), PushSelection::All);
     }
 
     #[tokio::test]
@@ -1698,5 +1537,74 @@ mod tests {
         assert!(summary.contains(
             "https://storage.googleapis.com/caliptra-github-ci-bitstreams/v1/0123456789abcdef/core-2.0-segmented/manifest.toml"
         ));
+
+        // Populate Vivado inputs and confirm run_bundle records input_hash.
+        fs::create_dir_all(tmp.path().join("hw/2.0/core/fpga")).unwrap();
+        fs::write(
+            tmp.path().join("hw/2.0/core/fpga/fpga_configuration.tcl"),
+            b"# tcl\n",
+        )
+        .unwrap();
+        fs::create_dir_all(
+            tmp.path()
+                .join("hw/2.0/caliptra-ss/third_party/caliptra-rtl/src/soc_ifc/rtl"),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path()
+                .join("hw/2.0/caliptra-ss/third_party/caliptra-rtl/src/soc_ifc/rtl/soc.sv"),
+            b"module soc; endmodule\n",
+        )
+        .unwrap();
+        let stage2 = tmp.path().join("vck2");
+        fs::create_dir_all(&stage2).unwrap();
+        fs::write(stage2.join("xsa_ss2p0_1234_segmented.xsa"), b"xsa").unwrap();
+        fs::write(stage2.join("runtime_1234.pdi"), b"pdi").unwrap();
+        let out_dir2 = tmp.path().join("out2");
+        let opts2 = BundleOptions {
+            staging_dir: stage2,
+            output_dir: out_dir2.clone(),
+            ..opts
+        };
+        run_bundle(tmp.path(), &opts2).await.unwrap();
+        let extract2 = tmp.path().join("extract2");
+        TarArchive::new(GzDecoder::new(
+            fs::File::open(out_dir2.join(crate::OUTPUT_BUNDLE_FILENAME)).unwrap(),
+        ))
+        .unpack(&extract2)
+        .unwrap();
+        let manifest2 = Manifest::load_from_path(&extract2.join("manifest.toml"))
+            .await
+            .unwrap();
+        assert_eq!(
+            manifest2.input_hash,
+            compute_variant_input_hash(tmp.path(), Variant::Core2_0Segmented.spec()).unwrap()
+        );
+        assert!(manifest2.input_hash.is_some());
+    }
+
+    #[test]
+    fn resolve_before_root_checks_hw_dir() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = tmp.path().join("repo");
+        let before_rel = repo_root.join(".ci-before");
+        fs::create_dir_all(before_rel.join("hw")).unwrap();
+        let empty_rel = repo_root.join(".empty");
+        fs::create_dir_all(&empty_rel).unwrap();
+        let before_abs = tmp.path().join("abs-before");
+        fs::create_dir_all(before_abs.join("hw")).unwrap();
+
+        assert_eq!(resolve_before_root(&repo_root, None), None);
+        assert_eq!(resolve_before_root(&repo_root, Some("")), None);
+        assert_eq!(resolve_before_root(&repo_root, Some(".missing")), None);
+        assert_eq!(resolve_before_root(&repo_root, Some(".empty")), None);
+        assert_eq!(
+            resolve_before_root(&repo_root, Some(".ci-before")),
+            Some(before_rel)
+        );
+        assert_eq!(
+            resolve_before_root(&repo_root, Some(before_abs.to_str().unwrap())),
+            Some(before_abs)
+        );
     }
 }

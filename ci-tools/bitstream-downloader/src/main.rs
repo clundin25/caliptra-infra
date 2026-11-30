@@ -245,6 +245,7 @@ async fn main() -> Result<()> {
                 date,
                 commit_hash: args.commit_hash,
                 caliptra_ss_commit: args.caliptra_ss_commit,
+                input_hash: None,
                 job_id: args.job_id,
                 segmented: args.segmented,
                 github_pr: args.github_pr,
@@ -289,7 +290,7 @@ async fn main() -> Result<()> {
         }
         Commands::CiMatrix => {
             let repo_root = resolve_repo_root(cli.repo_root.as_deref())?;
-            run_ci_matrix(&repo_root)?;
+            run_ci_matrix(&repo_root).await?;
         }
         Commands::Bundle(args) => {
             let repo_root = resolve_repo_root(cli.repo_root.as_deref())?;

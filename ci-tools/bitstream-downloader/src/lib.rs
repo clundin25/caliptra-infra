@@ -15,6 +15,7 @@ use tar::Builder as TarBuilder;
 use tokio::fs::{self, File};
 
 pub mod builder;
+pub mod inputs;
 
 pub const MANIFEST_SCHEMA_VERSION: &str = "1";
 pub const OUTPUT_BUNDLE_FILENAME: &str = "caliptra-bitstream.tar.gz";
@@ -30,6 +31,8 @@ pub struct Manifest {
     pub commit_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caliptra_ss_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_hash: Option<String>,
     pub job_id: String,
     pub segmented: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,6 +407,7 @@ mod tests {
             date: "2026-07-13T00:00:00Z".to_string(),
             commit_hash: "1234567890abcdef".to_string(),
             caliptra_ss_commit: None,
+            input_hash: None,
             job_id: "100".to_string(),
             segmented: true,
             github_pr: None,
@@ -539,15 +543,19 @@ mod tests {
     #[test]
     fn test_manifest_to_toml_sanitizes_urls() -> Result<()> {
         let mut manifest = test_manifest();
+        manifest.input_hash = Some("deadbeef".to_string());
         manifest.xsa_url = Some("https://storage.googleapis.com/my-bucket/projects/_/buckets/v1/hash/system.xsa".to_string());
         manifest.pdi_url = Some("https://storage.googleapis.com/my-bucket/projects/_/buckets/v1/hash/subsystem.pdi".to_string());
         manifest.bin_url = Some("https://storage.googleapis.com/my-bucket/projects/_/buckets/v1/hash/caliptra_fpga.bin".to_string());
 
         let toml_str = manifest.to_toml()?;
         assert!(!toml_str.contains("/_/buckets/"));
+        assert!(toml_str.contains("input_hash = \"deadbeef\""));
         assert!(toml_str.contains("https://storage.googleapis.com/my-bucket/v1/hash/system.xsa"));
         assert!(toml_str.contains("https://storage.googleapis.com/my-bucket/v1/hash/subsystem.pdi"));
         assert!(toml_str.contains("https://storage.googleapis.com/my-bucket/v1/hash/caliptra_fpga.bin"));
+        let parsed = Manifest::from_toml(&toml_str)?;
+        assert_eq!(parsed.input_hash.as_deref(), Some("deadbeef"));
         Ok(())
     }
 }
