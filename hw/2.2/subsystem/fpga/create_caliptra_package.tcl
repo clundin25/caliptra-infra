@@ -97,13 +97,20 @@ add_files [ glob $usbDir/integration/rtl/generated/*.sv ]
 add_files [ glob $usbDir/usb_hub_composite_device/RTL/INTERFACE/*.vhdl ]
 add_files [ glob $usbDir/usb_hub_composite_device/RTL/RTL/*.sv ]
 add_files [ glob $usbDir/usb_hub_composite_device/RTL/RTL/*.vhdl ]
-# Temporary workaround for chipsalliance/usb2#105 Bug 2 (2.1 + 2.2):
-# Prevent orphaned FuncCtrl Clear SuspendM (0x86 0x40) deadlocking the ULPI PHY
-# while validating upstream chipsalliance/usb2#106 fixes on the FPGA.
+# Temporary workarounds for open chipsalliance/usb2#105 bugs:
+# - usb_pie_bug2_fix.patch (Bug 2.1 + 2.2): prevent orphaned FuncCtrl Clear
+#   SuspendM (0x86 0x40) deadlocking the ULPI PHY.
+# - usb_ocp_arb_toggle_fix.patch (Bug 1A): keep rsp_live_active_c deasserted in
+#   T_IDLE/T_MIRROR so early EP0 IN tokens NAK instead of emitting 64-byte data.
 file copy -force $usbDir/usb_hub_composite_device/RTL/RTL/usb_pie.m.vhdl $outputDir/usb_pie.m.vhdl
 exec patch $outputDir/usb_pie.m.vhdl $fpgaDir/src/usb_pie_bug2_fix.patch
 remove_files [ glob $usbDir/usb_hub_composite_device/RTL/RTL/usb_pie.m.vhdl ]
 add_files $outputDir/usb_pie.m.vhdl
+
+file copy -force $usbDir/usb_hub_composite_device/RTL/RTL/usb_ocp_recovery_post_sync_arb.m.vhdl $outputDir/usb_ocp_recovery_post_sync_arb.m.vhdl
+exec patch $outputDir/usb_ocp_recovery_post_sync_arb.m.vhdl $fpgaDir/src/usb_ocp_arb_toggle_fix.patch
+remove_files [ glob $usbDir/usb_hub_composite_device/RTL/RTL/usb_ocp_recovery_post_sync_arb.m.vhdl ]
+add_files $outputDir/usb_ocp_recovery_post_sync_arb.m.vhdl
 add_files [ glob $usbDir/usb_hub_composite_device/RTL/STRUCTURE/*.vhdl ]
 set_property file_type {VHDL 2008} [get_files *.vhdl]
 
